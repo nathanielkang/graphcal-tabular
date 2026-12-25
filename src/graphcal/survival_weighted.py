@@ -1,16 +1,16 @@
-"""Revision 2: unscreened GraphCal proposals with reliability-weighted MAE.
+"""Revision 2: unscreened GraphCal proposals with empirical survival weights.
 
-Keeps the current joint graph, sparsity budgets at kappa=2, hop
-neighborhoods, and Ledoit-Wolf Gaussian. Drops both hard screens, sets
-the over-generation multiplier to one, and draws exactly b_i proposals
-per sparse anchor. Reliability scales use only current GraphCal hop
-objects. Training pairs each real mini-batch with an independent
-synthetic batch and locks the synthetic balance at 0.25.
+Keeps the current joint graph, sparsity budgets, hop neighborhoods, and
+Ledoit-Wolf Gaussian. Drops both hard screens, sets the proposal count
+per sparse anchor to b_i, and skips farthest-point retention. Each draw
+receives a parameter-free reliability r_m in [0, 1] from geometric and
+target survival ranks inside the source hop. Training keeps the base
+MLP real mini-batch schedule and importance-samples a decoupled
+synthetic batch.
 """
 from __future__ import annotations
 
 import copy
-import inspect
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -27,14 +27,8 @@ from .augmenter import (
 )
 from .revision_models import FittedMLP, Network
 
-BETA_SYN = 0.25
-TAU_D = 1.5
-TAU_Y = 2.0
-SIGMA_MIN = 0.05
-EPS_D = 1e-8
-KAPPA_LOCKED = 2.0
-GAMMA_UNSCREENED = 1.0
-REAL_BATCH = 128
+VARIANT_ID = "graphcal_survival"
+EPS_S = 1e-8
 MAX_EPOCHS = 200
 PATIENCE = 20
 LEARNING_RATES = (1e-3, 3e-3)
@@ -42,7 +36,7 @@ WEIGHT_DECAY = 1e-4
 
 
 @dataclass
-class ReliabilityGenerateResult:
+class SurvivalGenerateResult:
     """Synthetic pool consumed by the Revision 2 fitter and protocol."""
 
     X_syn: np.ndarray
@@ -80,45 +74,102 @@ def _kernel_weights(query: np.ndarray, refs: np.ndarray, bandwidth: float) -> np
     return raw / total
 
 
-def _hop_bandwidth(feat: np.ndarray, hop_idx: np.ndarray, anchor: int) -> float:
-    others = hop_idx[hop_idx != anchor]
+def hop_numerical_bandwidth(feat: np.ndarray, hop_idx: np.ndarray, anchor: int) -> float:
+    """Median numerical spacing from the source anchor, floored at EPS_S."""
+    others = hop_idx[hop_idx != int(anchor)]
     if others.size == 0:
-        return EPS_D
-    dist = np.linalg.norm(feat[others] - feat[anchor], axis=1)
-    return float(max(np.median(dist), EPS_D))
+        return EPS_S
+    dist = np.linalg.norm(feat[others] - feat[int(anchor)], axis=1)
+    return float(max(float(np.median(dist)), EPS_S))
 
 
-def _loo_kernel_scale(
-    feat: np.ndarray,
-    y_std: np.ndarray,
-    hop_idx: np.ndarray,
-    bandwidth: float,
-) -> float:
-    residuals = []
-    for j in hop_idx:
-        others = hop_idx[hop_idx != j]
-        if others.size == 0:
-            residuals.append(0.0)
-            continue
-        weights = _kernel_weights(feat[j], feat[others], bandwidth)
-        y_hat = float(np.dot(weights, y_std[others]))
-        residuals.append(abs(float(y_std[j]) - y_hat))
-    return float(max(np.median(np.asarray(residuals, dtype=np.float64)), SIGMA_MIN))
+def hop_leave_self_nn_distances(z_hop: np.ndarray) -> np.ndarray:
+    """Leave-self-out nearest-neighbor distance of every hop row."""
+    z_hop = np.asarray(z_hop, dtype=np.float64)
+    n_hop = int(z_hop.shape[0])
+    if n_hop <= 1:
+        return np.zeros(n_hop, dtype=np.float64)
+    sq = np.einsum("ij,ij->i", z_hop, z_hop)
+    dist_sq = sq[:, None] + sq[None, :] - 2.0 * z_hop @ z_hop.T
+    np.fill_diagonal(dist_sq, np.inf)
+    return np.sqrt(np.maximum(dist_sq.min(axis=1), 0.0))
 
 
-def _local_kernel_target(
+def proposal_isolation(z_star: np.ndarray, z_hop: np.ndarray) -> float:
+    """Nearest-neighbor distance from a proposal to the hop neighborhood."""
+    delta = np.asarray(z_hop, dtype=np.float64) - np.asarray(z_star, dtype=np.float64).reshape(1, -1)
+    return float(np.sqrt(np.maximum(np.einsum("ij,ij->i", delta, delta).min(), 0.0)))
+
+
+def geometric_survival(d_hop: np.ndarray, d_proposal: float) -> float:
+    """Fraction of real hop rows at least as isolated as the proposal."""
+    d_hop = np.asarray(d_hop, dtype=np.float64).reshape(-1)
+    if d_hop.size == 0:
+        return 0.0
+    return float(np.mean(d_hop >= float(d_proposal)))
+
+
+def kernel_prediction(
     query_feat: np.ndarray,
-    feat: np.ndarray,
-    y_std: np.ndarray,
-    hop_idx: np.ndarray,
+    feat_hop: np.ndarray,
+    y_hop: np.ndarray,
     bandwidth: float,
 ) -> float:
-    weights = _kernel_weights(query_feat, feat[hop_idx], bandwidth)
-    return float(np.dot(weights, y_std[hop_idx]))
+    weights = _kernel_weights(query_feat, feat_hop, bandwidth)
+    return float(np.dot(weights, y_hop))
 
 
-class ReliabilityWeightedGenerator(GraphCalAugmenter):
-    """Unscreened GraphCal generator that emits reliability-weighted proposals.
+def leave_one_out_kernel_errors(
+    feat_hop: np.ndarray,
+    y_hop: np.ndarray,
+    bandwidth: float,
+) -> np.ndarray:
+    """Absolute leave-one-out Nadaraya-Watson errors on real hop rows."""
+    n_hop = int(feat_hop.shape[0])
+    errors = np.zeros(n_hop, dtype=np.float64)
+    for j in range(n_hop):
+        others = np.arange(n_hop) != j
+        if not np.any(others):
+            errors[j] = 0.0
+            continue
+        y_hat = kernel_prediction(feat_hop[j], feat_hop[others], y_hop[others], bandwidth)
+        errors[j] = abs(float(y_hop[j]) - y_hat)
+    return errors
+
+
+def target_survival(loo_errors: np.ndarray, proposal_error: float) -> float:
+    """Fraction of real hop rows whose LOO error is at least the proposal error."""
+    loo_errors = np.asarray(loo_errors, dtype=np.float64).reshape(-1)
+    if loo_errors.size == 0:
+        return 0.0
+    return float(np.mean(loo_errors >= float(proposal_error)))
+
+
+def survival_weight(
+    z_hop: np.ndarray,
+    feat_hop: np.ndarray,
+    y_hop: np.ndarray,
+    z_star: np.ndarray,
+    feat_star: np.ndarray,
+    y_star: float,
+    bandwidth: float,
+    d_hop: np.ndarray | None = None,
+    loo_errors: np.ndarray | None = None,
+) -> tuple[float, float, float]:
+    """Return (p_geo, p_tar, r) for one proposal against its source hop."""
+    if d_hop is None:
+        d_hop = hop_leave_self_nn_distances(z_hop)
+    if loo_errors is None:
+        loo_errors = leave_one_out_kernel_errors(feat_hop, y_hop, bandwidth)
+    p_geo = geometric_survival(d_hop, proposal_isolation(z_star, z_hop))
+    y_loc = kernel_prediction(feat_star, feat_hop, y_hop, bandwidth)
+    p_tar = target_survival(loo_errors, abs(float(y_star) - y_loc))
+    r_m = float(min(max(p_geo * p_tar, 0.0), 1.0))
+    return p_geo, p_tar, r_m
+
+
+class SurvivalWeightedGenerator(GraphCalAugmenter):
+    """Unscreened GraphCal generator that emits survival-weighted proposals.
 
     Hop neighborhoods always contain the source anchor, so a constructed
     GraphCal hop is never empty. If a hop were empty, that anchor would
@@ -131,7 +182,7 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
         k: int | None = None,
         q_percentile: float = 30.0,
         hop_count: int = 2,
-        kappa: float = KAPPA_LOCKED,
+        kappa: float = 2.0,
         alpha_y: float = 1.0,
         min_multiplier: float = 2.0,
         max_hops: int = 4,
@@ -144,8 +195,8 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
             k=k,
             q_percentile=q_percentile,
             hop_count=hop_count,
-            kappa=KAPPA_LOCKED,
-            gamma=GAMMA_UNSCREENED,
+            kappa=kappa,
+            gamma=1.0,
             alpha_y=alpha_y,
             min_multiplier=min_multiplier,
             max_hops=max_hops,
@@ -157,10 +208,7 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
             ridge_residual=False,
             random_state=random_state,
         )
-        if float(kappa) != KAPPA_LOCKED:
-            raise ValueError("Revision 2 locks kappa at 2")
-        self.kappa = KAPPA_LOCKED
-        self.gamma = GAMMA_UNSCREENED
+        self.gamma = 1.0
         self.verify = False
         self.residual_screen = False
 
@@ -169,7 +217,7 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
         X: np.ndarray,
         y: np.ndarray,
         cat_mask: np.ndarray | None = None,
-    ) -> ReliabilityGenerateResult:
+    ) -> SurvivalGenerateResult:
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64).reshape(-1)
         if X.ndim != 2 or X.shape[0] != y.size or y.size < 3:
@@ -239,9 +287,11 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
             "farthest_point": False,
             "d_num": int(num_mask.sum()) if cat_mask is not None else int(d),
             "mean_r": 0.0,
+            "R_syn": 0.0,
             "n_syn": 0,
             "sum_budget": 0,
             "empty_hop_anchors": 0,
+            "variant": VARIANT_ID,
         }
 
         empty_X = np.empty((0, d), dtype=np.float64)
@@ -249,7 +299,7 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
         empty_r = np.empty((0,), dtype=np.float64)
         empty_a = np.empty((0,), dtype=int)
         if sparse_indices.size == 0:
-            return ReliabilityGenerateResult(
+            return SurvivalGenerateResult(
                 empty_X, empty_y, empty_r, empty_a, diagnostics, budgets,
             )
 
@@ -308,10 +358,11 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
 
             samples = self._draw_gaussian(mu, cov, budget)
             num_generated += int(samples.shape[0])
-            bandwidth = _hop_bandwidth(feat, neigh_idx, int(i))
-            sigma_loc = _loo_kernel_scale(feat, yn, neigh_idx, bandwidth)
-            scale_a = float(max(self.train_mean_dist_[int(i)], EPS_D))
-            z_anchor = z[int(i)]
+            bandwidth = hop_numerical_bandwidth(feat, neigh_idx, int(i))
+            feat_hop = feat[neigh_idx]
+            y_hop = yn[neigh_idx]
+            d_hop = hop_leave_self_nn_distances(z_local)
+            loo_errors = leave_one_out_kernel_errors(feat_hop, y_hop, bandwidth)
 
             x_std = samples[:, :-1]
             y_std = samples[:, -1] / max(self.alpha_y, 1e-12)
@@ -320,19 +371,17 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
             query_feat = _project_num(x_std, num_mask)
 
             for m in range(samples.shape[0]):
-                cand = samples[m]
-                d_rel = float(np.linalg.norm(cand - z_anchor) / scale_a)
-                y_loc = _local_kernel_target(query_feat[m], feat, yn, neigh_idx, bandwidth)
-                delta_y = abs(float(y_std[m]) - y_loc) / sigma_loc
-                r_m = float(
-                    np.exp(
-                        -(d_rel ** 2) / (2.0 * TAU_D ** 2)
-                        - (delta_y ** 2) / (2.0 * TAU_Y ** 2)
-                    )
+                _, _, r_m = survival_weight(
+                    z_local,
+                    feat_hop,
+                    y_hop,
+                    samples[m],
+                    query_feat[m],
+                    float(y_std[m]),
+                    bandwidth,
+                    d_hop=d_hop,
+                    loo_errors=loo_errors,
                 )
-                if not np.isfinite(r_m) or r_m <= 0.0:
-                    r_m = float(np.nextafter(0.0, 1.0))
-                r_m = float(min(max(r_m, np.nextafter(0.0, 1.0)), 1.0))
                 generated_X.append(np.asarray(x_back[m], dtype=np.float64))
                 generated_y.append(float(y_back[m]))
                 generated_r.append(r_m)
@@ -355,26 +404,27 @@ class ReliabilityWeightedGenerator(GraphCalAugmenter):
             "max_hops_used": int(max_hops_used),
             "augmentation_ratio": float(n_syn / max(n, 1)),
             "mean_r": mean_r,
+            "R_syn": float(np.sum(r)) if n_syn else 0.0,
             "n_syn": n_syn,
             "sum_budget": int(budgets.sum()),
             "empty_hop_anchors": int(empty_hop_anchors),
         })
-        return ReliabilityGenerateResult(X_syn, y_syn, r, anchors, diagnostics, budgets)
+        return SurvivalGenerateResult(X_syn, y_syn, r, anchors, diagnostics, budgets)
 
 
-def generate_reliability_weighted(
+def generate_survival_weighted(
     X: np.ndarray,
     y: np.ndarray,
     *,
     cat_mask: np.ndarray | None = None,
     random_state: int = 42,
     k: int | None = None,
-) -> ReliabilityGenerateResult:
-    generator = ReliabilityWeightedGenerator(k=k, random_state=random_state)
+) -> SurvivalGenerateResult:
+    generator = SurvivalWeightedGenerator(k=k, random_state=random_state)
     return generator.generate(X, y, cat_mask=cat_mask)
 
 
-def fit_mlp_reliability(
+def fit_mlp_survival(
     x,
     y,
     x_tune,
@@ -387,14 +437,8 @@ def fit_mlp_reliability(
     configuration=0,
     learning_rate=None,
     max_epochs=MAX_EPOCHS,
-    beta_syn=BETA_SYN,
 ):
-    """Train the shared MLP with reliability-weighted MAE and decoupled batches.
-
-    beta_syn is locked at 0.25. It is not a searched hyperparameter.
-    """
-    if float(beta_syn) != BETA_SYN:
-        raise ValueError("beta_syn is locked at 0.25")
+    """Train the shared MLP with survival-weighted MAE and decoupled batches."""
     if configuration not in (0, 1):
         raise ValueError("Only the two paired configurations are defined")
     if learning_rate is None:
@@ -411,10 +455,12 @@ def fit_mlp_reliability(
         x_syn_arr = np.asarray(x_syn, dtype=np.float64)
         y_syn_arr = np.asarray(y_syn, dtype=np.float64).reshape(-1)
         if r is None:
-            raise ValueError("Reliability weights are required when synthetic rows are present")
+            raise ValueError("Survival weights are required when synthetic rows are present")
         r_arr = np.asarray(r, dtype=np.float64).reshape(-1)
         if x_syn_arr.shape[0] != y_syn_arr.size or r_arr.size != y_syn_arr.size:
             raise ValueError("Synthetic features, targets, and weights must share a row count")
+        if np.any(r_arr < 0.0) or np.any(r_arr > 1.0) or not np.isfinite(r_arr).all():
+            raise ValueError("Survival weights must lie in [0, 1]")
 
     torch.manual_seed(seed)
     scaler = StandardScaler().fit(x)
@@ -427,11 +473,25 @@ def fit_mlp_reliability(
     if n_syn:
         tx_syn = torch.tensor(scaler.transform(x_syn_arr), dtype=torch.float32)
         ty_syn = torch.tensor((y_syn_arr - ym) / ys, dtype=torch.float32)
-        tr = torch.tensor(r_arr, dtype=torch.float32)
+        r_np = np.asarray(r_arr, dtype=np.float64)
     else:
         tx_syn = torch.empty((0, x.shape[1]), dtype=torch.float32)
         ty_syn = torch.empty((0,), dtype=torch.float32)
-        tr = torch.empty((0,), dtype=torch.float32)
+        r_np = np.empty((0,), dtype=np.float64)
+
+    n_real = int(ty.numel())
+    R_syn = float(np.sum(r_np)) if n_syn else 0.0
+    if R_syn > 0.0:
+        q = r_np / R_syn
+        q = np.where(r_np > 0.0, q, 0.0)
+        q_sum = float(q.sum())
+        if q_sum <= 0.0 or not np.isfinite(q_sum):
+            R_syn = 0.0
+            q = np.empty((0,), dtype=np.float64)
+        else:
+            q = q / q_sum
+    else:
+        q = np.empty((0,), dtype=np.float64)
 
     targets = torch.linspace(float(ty.min()), float(ty.max()), 22)[1:-1]
     net = Network(x.shape[1], targets)
@@ -442,22 +502,24 @@ def fit_mlp_reliability(
     best = None
     stale = 0
     history = []
-    n_real = int(ty.numel())
-    b_syn = min(REAL_BATCH, n_syn) if n_syn else 0
-
     for epoch in range(max_epochs):
         net.train()
         total = 0.0
         n_updates = 0
-        for indices in torch.randperm(n_real, generator=generator).split(REAL_BATCH):
+        for indices in torch.randperm(n_real, generator=generator).split(128):
             xb, yb = tx[indices], ty[indices]
             pred, _ = net(xb)
-            loss = F.l1_loss(pred, yb)
-            if n_syn:
-                syn_idx = syn_rng.integers(0, n_syn, size=b_syn)
+            real_term = F.l1_loss(pred, yb)
+            if R_syn > 0.0:
+                b_syn = min(int(indices.numel()), n_syn)
+                syn_idx = syn_rng.choice(n_syn, size=b_syn, replace=True, p=q)
+                if np.any(r_np[syn_idx] <= 0.0):
+                    raise RuntimeError("Zero-weight synthetic draws must not enter a batch")
                 pred_syn, _ = net(tx_syn[syn_idx])
-                syn_term = (tr[syn_idx] * torch.abs(pred_syn - ty_syn[syn_idx])).sum() / float(b_syn)
-                loss = loss + BETA_SYN * syn_term
+                syn_term = torch.abs(pred_syn - ty_syn[syn_idx]).mean()
+                loss = (n_real / (n_real + R_syn)) * real_term + (R_syn / (n_real + R_syn)) * syn_term
+            else:
+                loss = real_term
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite training loss")
             optimizer.zero_grad()
@@ -465,9 +527,9 @@ def fit_mlp_reliability(
             optimizer.step()
             total += float(loss.detach()) * len(indices)
             n_updates += 1
-        expected_updates = int(math.ceil(n_real / REAL_BATCH))
+        expected_updates = int(math.ceil(n_real / 128))
         if n_updates != expected_updates:
-            raise RuntimeError("Real epoch length must equal ceil(n / 128)")
+            raise RuntimeError("Real epoch length must match the base MLP mini-batch schedule")
         net.eval()
         with torch.no_grad():
             tune_prediction = net(tt)[0].numpy() * ys + ym
@@ -483,8 +545,3 @@ def fit_mlp_reliability(
             break
     net.load_state_dict(best)
     return FittedMLP(net, scaler, ym, ys, history)
-
-
-def beta_syn_default() -> float:
-    default = inspect.signature(fit_mlp_reliability).parameters["beta_syn"].default
-    return float(default)

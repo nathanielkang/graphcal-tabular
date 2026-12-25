@@ -25,19 +25,19 @@ python scripts/run_revision_protocol.py --help
 
 Three optional GraphCal variants can be added to `--methods` without changing the default comparison:
 
-- `graphcal_patch_ridge` builds distance-capped joint patches, copies categorical coordinates from the sparse anchor, and assigns targets from a locally weighted numerical ridge plus a centered in-patch residual.
-- `graphcal_reliability` keeps the current Ledoit–Wolf generator, drops hard screens, and trains with reliability-weighted absolute error at a locked synthetic balance of 0.25.
-- `graphcal_predictive` rebuilds the graph in a kernel-ridge predictive metric with an isotropic floor and capped error-coupled budgets, while regional evaluation stays on the Euclidean sparse set.
+- `graphcal_tangent` draws unshrunk mutual-neighbor tangent pairs in continuous joint coordinates and copies raw categorical values from the sparse anchor.
+- `graphcal_survival` keeps the current Ledoit–Wolf generator, drops hard screens, and trains with empirical survival weights and decoupled importance-sampled mini-batches.
+- `graphcal_invmetric` rebuilds the graph in a closed-form inverse-regression predictive metric, then runs inherited GraphCal proposals and screens in that geometry, while regional evaluation stays on the Euclidean sparse set.
 
 ```bash
-python scripts/run_revision_protocol.py --methods vanilla graphcal graphcal_patch_ridge graphcal_reliability graphcal_predictive --pilot
+python scripts/run_revision_protocol.py --methods vanilla graphcal graphcal_tangent graphcal_survival graphcal_invmetric --pilot
 ```
 
-Dataset caches for the revision protocol live under `data/revision_cache/` after you run the prepare / OpenML ingest scripts. Pickle caches are **not** shipped in this mirror (file-size limits); rebuild them locally:
+Rebuild the dataset caches before a protocol run:
 
 ```bash
 python scripts/prepare_revision_data.py
-python scripts/add_hunt_openml_datasets.py   # optional extra OpenML sets
+python scripts/add_hunt_openml_datasets.py
 ```
 
 ## Layout

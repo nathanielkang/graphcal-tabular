@@ -1,4 +1,4 @@
-"""Checks for Revision 3 predictive-metric augmentation."""
+"""Checks for Revision 3 inverse-regression metric augmentation."""
 from __future__ import annotations
 
 import sys
@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.graphcal.augmenter import GraphCalResult
-from src.graphcal.predictive_metric import PredictiveMetricAugmenter
+from src.graphcal.inverse_metric import InverseMetricAugmenter, VARIANT_ID
 
 
 def _tiny_xy(n: int = 40, d: int = 3, seed: int = 0):
@@ -21,35 +21,12 @@ def _tiny_xy(n: int = 40, d: int = 3, seed: int = 0):
     return x, y
 
 
-def test_metric_spd_trace_and_eigenvalue_floor():
-    x, y = _tiny_xy()
-    aug = PredictiveMetricAugmenter(random_state=0)
-    aug.fit_transform(x, y)
-    metric = np.asarray(aug.M_, dtype=np.float64)
-    d = x.shape[1]
-    assert metric.shape == (d, d)
-    np.testing.assert_allclose(metric, metric.T, atol=1e-10)
-    evals = np.linalg.eigvalsh(metric)
-    assert np.all(evals > 0.0)
-    np.testing.assert_allclose(float(np.trace(metric)), float(d), atol=1e-8)
-    assert float(np.min(evals)) >= 0.35 - 1e-6
-
-
-def test_budget_never_exceeds_three():
-    x, y = _tiny_xy(n=50, d=4, seed=1)
-    aug = PredictiveMetricAugmenter(random_state=1)
-    result = aug.fit_transform(x, y)
-    assert hasattr(aug, "budgets_")
-    assert int(np.max(aug.budgets_)) <= 3
-    extra = int(result.y_aug.size - y.size)
-    assert extra <= 3 * int(np.sum(aug.budgets_ > 0))
-
-
 def test_output_finite_and_original_rows_preserved():
     x, y = _tiny_xy(n=36, d=3, seed=2)
-    aug = PredictiveMetricAugmenter(random_state=2)
+    aug = InverseMetricAugmenter(random_state=2)
     result = aug.fit_transform(x, y)
     assert isinstance(result, GraphCalResult)
+    assert result.diagnostics.get("variant") == VARIANT_ID
     assert np.isfinite(result.X_aug).all()
     assert np.isfinite(result.y_aug).all()
     np.testing.assert_array_equal(result.X_aug[: x.shape[0]], x)
@@ -58,9 +35,38 @@ def test_output_finite_and_original_rows_preserved():
     assert result.X_aug.shape[0] == result.y_aug.size
 
 
-def test_euclidean_freeze_attributes_exist_after_fit():
+def test_metric_symmetric_pd_trace_d():
+    x, y = _tiny_xy(n=48, d=4, seed=0)
+    aug = InverseMetricAugmenter(random_state=0)
+    aug.fit_transform(x, y)
+    metric = np.asarray(aug.M_, dtype=np.float64)
+    d = x.shape[1]
+    assert metric.shape == (d, d)
+    np.testing.assert_allclose(metric, metric.T, atol=1e-10)
+    evals = np.linalg.eigvalsh(metric)
+    assert np.all(evals > 0.0)
+    np.testing.assert_allclose(float(np.trace(metric)), float(d), atol=1e-8)
+    assert float(np.min(evals)) >= 0.5 - 1e-8
+
+
+def test_noise_features_do_not_dominate_linear_coordinate():
+    rng = np.random.default_rng(11)
+    n = 90
+    signal = rng.normal(size=n)
+    noise = rng.normal(size=(n, 5))
+    x = np.column_stack((signal, noise))
+    y = 2.5 * signal + 0.04 * rng.normal(size=n)
+    aug = InverseMetricAugmenter(random_state=11)
+    aug.fit_transform(x, y)
+    diag = np.diag(np.asarray(aug.M_, dtype=np.float64))
+    noise_max = float(np.max(diag[1:]))
+    assert noise_max < diag[0]
+    assert noise_max <= 1.25 * float(np.median(diag[1:])) + 0.35
+
+
+def test_euclidean_evaluation_region_still_defined():
     x, y = _tiny_xy(n=32, d=3, seed=3)
-    aug = PredictiveMetricAugmenter(random_state=3)
+    aug = InverseMetricAugmenter(random_state=3)
     aug.fit_transform(x, y)
     assert hasattr(aug, "sparse_indices_euclidean_")
     assert hasattr(aug, "reference_z_euclidean_")

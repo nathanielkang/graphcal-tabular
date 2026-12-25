@@ -15,9 +15,9 @@ if str(ROOT) not in sys.path:
 
 from src.graphcal import GraphCalAugmenter
 from src.graphcal.metrics import mae, tail_mae
-from src.graphcal.patch_ridge import PatchRidgeAugmenter
-from src.graphcal.predictive_metric import PredictiveMetricAugmenter
-from src.graphcal.reliability_weighted import ReliabilityWeightedGenerator, fit_mlp_reliability
+from src.graphcal.inverse_metric import InverseMetricAugmenter
+from src.graphcal.mutual_tangent import MutualTangentAugmenter
+from src.graphcal.survival_weighted import SurvivalWeightedGenerator, fit_mlp_survival
 
 
 def make_synthetic_regression(n: int = 800, d: int = 8, seed: int = 42):
@@ -63,25 +63,26 @@ def main() -> None:
     print(f"  GraphCal Tail MAE@95%: {tail_mae(y_test, pred_aug, q=0.95):.4f}")
 
     print("[Inspection 4] Revision generators")
-    patch = PatchRidgeAugmenter(random_state=42).fit_transform(X_train, y_train)
-    pred_metric = PredictiveMetricAugmenter(random_state=42).fit_transform(X_train, y_train)
-    rel = ReliabilityWeightedGenerator(random_state=42).generate(X_train, y_train)
+    tangent = MutualTangentAugmenter(random_state=42).fit_transform(X_train, y_train)
+    inv_metric = InverseMetricAugmenter(random_state=42).fit_transform(X_train, y_train)
+    surv = SurvivalWeightedGenerator(random_state=42).generate(X_train, y_train)
     for name, xa, ya in (
-        ("patch-ridge", patch.X_aug, patch.y_aug),
-        ("predictive-metric", pred_metric.X_aug, pred_metric.y_aug),
+        ("mutual-tangent", tangent.X_aug, tangent.y_aug),
+        ("inverse-metric", inv_metric.X_aug, inv_metric.y_aug),
     ):
         assert xa.shape[0] == ya.shape[0], f"{name} X/y size mismatch"
         assert xa.shape[0] >= X_train.shape[0], f"{name} shrank the fitting pool"
         assert np.isfinite(xa).all() and np.isfinite(ya).all(), f"{name} produced non-finite rows"
         print(f"  {name}: n_aug={xa.shape[0] - X_train.shape[0]}")
-    assert rel.X_syn.shape[0] == rel.y_syn.shape[0] == rel.r.shape[0]
-    assert np.isfinite(rel.X_syn).all() and np.isfinite(rel.y_syn).all() and np.isfinite(rel.r).all()
-    print(f"  reliability: n_syn={rel.y_syn.shape[0]} mean_r={float(np.mean(rel.r)) if rel.r.size else 0.0:.4f}")
-    rel_model = fit_mlp_reliability(
+    assert surv.X_syn.shape[0] == surv.y_syn.shape[0] == surv.r.shape[0]
+    assert np.isfinite(surv.X_syn).all() and np.isfinite(surv.y_syn).all() and np.isfinite(surv.r).all()
+    assert np.all(surv.r >= 0.0) and np.all(surv.r <= 1.0)
+    print(f"  survival: n_syn={surv.y_syn.shape[0]} mean_r={float(np.mean(surv.r)) if surv.r.size else 0.0:.4f}")
+    surv_model = fit_mlp_survival(
         X_train, y_train, X_test, y_test, seed=42,
-        x_syn=rel.X_syn, y_syn=rel.y_syn, r=rel.r, max_epochs=2,
+        x_syn=surv.X_syn, y_syn=surv.y_syn, r=surv.r, max_epochs=2,
     )
-    print(f"  reliability MAE: {mae(y_test, rel_model.predict(X_test)):.4f}")
+    print(f"  survival MAE: {mae(y_test, surv_model.predict(X_test)):.4f}")
 
     print("=== Smoke test completed successfully ===")
 

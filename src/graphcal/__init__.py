@@ -1,14 +1,14 @@
 """GraphCal package."""
 
 from .augmenter import GraphCalAugmenter
-from .patch_ridge import PatchRidgeAugmenter
-from .predictive_metric import PredictiveMetricAugmenter
-from .reliability_weighted import ReliabilityWeightedGenerator, fit_mlp_reliability
+from .inverse_metric import InverseMetricAugmenter
+from .mutual_tangent import MutualTangentAugmenter
+from .survival_weighted import SurvivalWeightedGenerator, fit_mlp_survival
 
 __all__ = [
     "GraphCalAugmenter",
-    "PatchRidgeAugmenter",
-    "PredictiveMetricAugmenter",
-    "ReliabilityWeightedGenerator",
-    "fit_mlp_reliability",
+    "InverseMetricAugmenter",
+    "MutualTangentAugmenter",
+    "SurvivalWeightedGenerator",
+    "fit_mlp_survival",
 ]
