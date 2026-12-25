@@ -17,10 +17,20 @@ python -m pip install -r requirements.txt
 python scripts/smoke_test.py
 ```
 
-Full revision-protocol driver (seven methods, configurable datasets and seeds):
+Full revision-protocol driver (configurable datasets, methods, and seeds):
 
 ```bash
 python scripts/run_revision_protocol.py --help
+```
+
+Three optional GraphCal variants can be added to `--methods` without changing the default comparison:
+
+- `graphcal_patch_ridge` builds distance-capped joint patches, copies categorical coordinates from the sparse anchor, and assigns targets from a locally weighted numerical ridge plus a centered in-patch residual.
+- `graphcal_reliability` keeps the current Ledoit–Wolf generator, drops hard screens, and trains with reliability-weighted absolute error at a locked synthetic balance of 0.25.
+- `graphcal_predictive` rebuilds the graph in a kernel-ridge predictive metric with an isotropic floor and capped error-coupled budgets, while regional evaluation stays on the Euclidean sparse set.
+
+```bash
+python scripts/run_revision_protocol.py --methods vanilla graphcal graphcal_patch_ridge graphcal_reliability graphcal_predictive --pilot
 ```
 
 Dataset caches for the revision protocol live under `data/revision_cache/` after you run the prepare / OpenML ingest scripts. Pickle caches are **not** shipped in this mirror (file-size limits); rebuild them locally:

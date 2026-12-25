@@ -24,10 +24,19 @@ from src.graphcal.benchmark_data import MAIN_DATASETS,load_revision_dataset
 from src.graphcal.metrics import evaluate_frozen_regions
 from src.graphcal.preprocessing import TrainingEncoder
 from src.graphcal.protocol import PAIRED_SETTINGS, comparison_family_size
+from src.graphcal.patch_ridge import PatchRidgeAugmenter
+from src.graphcal.predictive_metric import PredictiveMetricAugmenter
+from src.graphcal.reliability_weighted import ReliabilityWeightedGenerator, fit_mlp_reliability
 from src.graphcal.revision_baselines import cems_reference,smogn_reference,smoter
 from src.graphcal.revision_models import fit_mlp
 
-METHODS=('vanilla','smoter','smogn','lds','balanced_mse','conr','prime','cems','graphcal')
+BASE_METHODS=('vanilla','smoter','smogn','lds','balanced_mse','conr','prime','cems','graphcal')
+REVISION_METHODS=('graphcal_patch_ridge','graphcal_reliability','graphcal_predictive')
+METHODS=BASE_METHODS+REVISION_METHODS
+
+
+def encoder_cat_mask(encoder) -> np.ndarray:
+    return np.array([col in encoder.mapping_ for col in encoder.columns_], dtype=bool)
 
 
 def graphcal_augmenter(args, *, kappa: float, seed: int) -> GraphCalAugmenter:
@@ -76,6 +85,7 @@ def evaluate_dataset(name,args,out):
     xf=encoder.fit_transform(frame.iloc[fit],y[fit])
     xt,xa,xe=[encoder.transform(frame.iloc[idx]) for idx in (tune,act,test)]
     yf,yt=y[fit],y[tune]
+    cat_mask=encoder_cat_mask(encoder)
     mcap=max(3*float(np.std(yf)),1e-8)
     split_path=out/(name+'_partition.npz')
     np.savez_compressed(split_path,**parts,effective_fitting=fit)
@@ -101,12 +111,26 @@ def evaluate_dataset(name,args,out):
                         if configuration==0:aug=region_result
                         else:aug=graphcal_augmenter(args, kappa=setting['kappa'], seed=seed).fit_transform(xf,yf)
                         ax,ay,diag=aug.X_aug,aug.y_aug,aug.diagnostics
+                    elif method=='graphcal_patch_ridge':
+                        aug=PatchRidgeAugmenter(kappa=2.0, random_state=seed).fit_transform(xf,yf,cat_mask=cat_mask)
+                        ax,ay,diag=aug.X_aug,aug.y_aug,aug.diagnostics
+                    elif method=='graphcal_predictive':
+                        aug=PredictiveMetricAugmenter(kappa=2.0, random_state=seed).fit_transform(xf,yf,cat_mask=cat_mask)
+                        ax,ay,diag=aug.X_aug,aug.y_aug,aug.diagnostics
+                    elif method=='graphcal_reliability':
+                        generated=ReliabilityWeightedGenerator(random_state=seed).generate(xf,yf,cat_mask=cat_mask)
+                        ax,ay,diag=xf,yf,generated.diagnostics
                     elif method=='smoter':ax,ay,diag=smoter(xf,yf,seed)
                     elif method=='smogn':ax,ay,diag=smogn_reference(xf,yf,seed)
                     elif method=='cems':ax,ay,diag=cems_reference(xf,yf,seed,configuration)
                     else:ax,ay,diag=xf,yf,{}
-                    model=fit_mlp(ax,ay,xt,yt,seed=seed,objective=objective,
-                        configuration=configuration,learning_rate=setting['learning_rate'],max_epochs=args.epochs)
+                    if method=='graphcal_reliability':
+                        model=fit_mlp_reliability(xf,yf,xt,yt,seed=seed,x_syn=generated.X_syn,y_syn=generated.y_syn,
+                            r=generated.r,configuration=configuration,learning_rate=setting['learning_rate'],
+                            max_epochs=args.epochs)
+                    else:
+                        model=fit_mlp(ax,ay,xt,yt,seed=seed,objective=objective,
+                            configuration=configuration,learning_rate=setting['learning_rate'],max_epochs=args.epochs)
                     score=float(np.mean(np.abs(model.predict(xt)-yt)))
                     if score<best_mae:
                         best,best_mae=model,score
@@ -155,7 +179,7 @@ def evaluate_dataset(name,args,out):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--datasets',nargs='+',default=list(MAIN_DATASETS))
-    p.add_argument('--methods',nargs='+',choices=METHODS,default=list(METHODS))
+    p.add_argument('--methods',nargs='+',choices=METHODS,default=list(BASE_METHODS))
     p.add_argument('--seeds',nargs='+',type=int,default=[42,123,456,789,2026])
     p.add_argument('--epochs',type=int,default=200)
     p.add_argument('--pilot',action='store_true')
