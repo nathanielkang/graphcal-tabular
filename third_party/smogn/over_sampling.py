@@ -161,17 +161,14 @@ def over_sampling(
     ## store results over null distance matrix of n x n
     dist_matrix = np.ndarray(shape = (n, n))
     
-    for i in tqdm(range(n), ascii = True, desc = "dist_matrix"):
+    # The tabular port uses all-numeric standardized rows. cdist implements
+    # the same Euclidean sum without materializing pandas Series for each pair.
+    if feat_count_nom == 0:
+        from scipy.spatial.distance import cdist
+        numeric = data_num.to_numpy(dtype=float)
+        dist_matrix = cdist(numeric, numeric, metric="euclidean")
+    for i in tqdm(range(n if feat_count_nom else 0), ascii = True, desc = "dist_matrix"):
         for j in range(n):
-            
-            ## utilize euclidean distance given that 
-            ## data is all numeric / continuous
-            if feat_count_nom == 0:
-                dist_matrix[i][j] = euclidean_dist(
-                    a = data_num.iloc[i],
-                    b = data_num.iloc[j],
-                    d = feat_count_num
-                )
             
             ## utilize heom distance given that 
             ## data contains both numeric / continuous 

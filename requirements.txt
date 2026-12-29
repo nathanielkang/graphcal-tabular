@@ -1,9 +1,7 @@
-numpy
-scikit-learn
-pandas
-scipy
-threadpoolctl
-tqdm
-torch
-openml
-pyarrow
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+scikit-learn>=1.4
+torch>=2.1
+threadpoolctl>=3.0
+tqdm>=4.60
